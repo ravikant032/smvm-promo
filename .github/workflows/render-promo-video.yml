@@ -1,0 +1,164 @@
+name: Render Promo Video with Audio (1080x1920 MP4)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'promo.html'
+      - 'voiceover.wav'
+      - '.github/workflows/render-promo-video.yml'
+  workflow_dispatch:
+    inputs:
+      html_file:
+        description: 'Path to HTML file in repo (e.g. promo.html)'
+        required: true
+        default: 'promo.html'
+      audio_file:
+        description: 'Path to voiceover audio in repo (e.g. voiceover.wav)'
+        required: false
+        default: 'voiceover.wav'
+      duration_seconds:
+        description: 'Fallback duration in seconds when no audio file is found'
+        required: true
+        default: '14'
+      fps:
+        description: 'Output frame rate (30 or 60)'
+        required: true
+        default: '30'
+
+permissions:
+  contents: read
+
+jobs:
+  render-html-to-mp4:
+    name: Record promo.html + Voiceover to Full HD MP4
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 3. Install FFmpeg & Playwright Chromium
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          npm init -y > /dev/null 2>&1
+          npm install --no-save playwright
+          npx playwright install chromium --with-deps
+
+      - name: 4. Record Full HD (1080x1920) Video & Merge Voiceover Audio
+        env:
+          HTML_FILE: ${{ github.event.inputs.html_file || 'promo.html' }}
+          AUDIO_FILE: ${{ github.event.inputs.audio_file || 'voiceover.wav' }}
+          FALLBACK_DURATION: ${{ github.event.inputs.duration_seconds || '14' }}
+          FPS: ${{ github.event.inputs.fps || '30' }}
+        run: |
+          HAS_AUDIO="false"
+          TARGET_DURATION="$FALLBACK_DURATION"
+
+          if [ -n "$AUDIO_FILE" ] && [ -f "$AUDIO_FILE" ]; then
+            HAS_AUDIO="true"
+            AUDIO_LEN=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$AUDIO_FILE")
+            TARGET_DURATION=$(python3 -c "print(f'{float(\"$AUDIO_LEN\") + 0.5:.2f}')")
+          fi
+
+          export TARGET_DURATION
+          python3 -m http.server 8080 >/dev/null 2>&1 &
+          SERVER_PID=$!
+          sleep 2
+
+          cat << 'EOF' > record_promo.mjs
+          import { chromium } from 'playwright';
+          import fs from 'fs';
+
+          const htmlFile = process.env.HTML_FILE || 'promo.html';
+          const durationSec = Number(process.env.TARGET_DURATION || 14);
+          const url = `http://127.0.0.1:8080/${htmlFile.replace(/^\/+/, '')}`;
+
+          const browser = await chromium.launch({
+            headless: true,
+            args: ['--no-sandbox', '--disable-dev-shm-usage', '--font-render-hinting=none']
+          });
+
+          const context = await browser.newContext({
+            viewport: { width: 1080, height: 1920 },
+            deviceScaleFactor: 1,
+            recordVideo: { dir: './raw_video', size: { width: 1080, height: 1920 } }
+          });
+
+          const recordStart = Date.now();
+          const page = await context.newPage();
+          await page.goto(url, { waitUntil: 'networkidle' });
+          await page.evaluate(() => document.fonts.ready);
+
+          await page.evaluate(() => {
+            const cleanBtn = document.getElementById('cleanBtn');
+            if (cleanBtn) cleanBtn.click();
+            const exitBtn = document.getElementById('exitCleanBtn');
+            if (exitBtn) exitBtn.style.display = 'none';
+
+            const style = document.createElement('style');
+            style.textContent = `
+              body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
+              .app-wrapper { padding: 0 !important; width: 1080px !important; height: 1920px !important; }
+              .stage { width: 1080px !important; height: 1920px !important; max-width: none !important; border-radius: 0 !important; }
+              .controls-bar, .hint-text, .exit-clean-btn { display: none !important; }
+            `;
+            document.head.appendChild(style);
+            window.dispatchEvent(new Event('resize'));
+
+            const replayBtn = document.getElementById('replayBtn');
+            if (replayBtn) replayBtn.click();
+          });
+
+          const trimStartSec = ((Date.now() - recordStart) / 1000).toFixed(3);
+          fs.writeFileSync('trim_start.txt', trimStartSec);
+          await page.waitForTimeout(Math.round((durationSec + 0.4) * 1000));
+
+          const videoPath = await page.video().path();
+          await context.close();
+          await browser.close();
+          fs.writeFileSync('raw_video_path.txt', videoPath);
+          EOF
+
+          node record_promo.mjs
+          kill $SERVER_PID || true
+
+          RAW_VIDEO=$(cat raw_video_path.txt)
+          TRIM_START=$(cat trim_start.txt)
+          mkdir -p output
+
+          if [ "$HAS_AUDIO" = "true" ]; then
+            ffmpeg -y -ss "$TRIM_START" -i "$RAW_VIDEO" -i "$AUDIO_FILE" -t "$TARGET_DURATION" \
+              -map 0:v:0 -map 1:a:0 \
+              -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#040b18,fps=${FPS}" \
+              -c:v libx264 -profile:v high -level 4.1 -pix_fmt yuv420p -crf 18 -preset slow \
+              -c:a aac -b:a 192k -ar 44100 -ac 2 -shortest -movflags +faststart \
+              output/promo-status-1080x1920.mp4
+          else
+            ffmpeg -y -ss "$TRIM_START" -i "$RAW_VIDEO" -t "$TARGET_DURATION" \
+              -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#040b18,fps=${FPS}" \
+              -c:v libx264 -profile:v high -level 4.1 -pix_fmt yuv420p -crf 18 -preset slow \
+              -movflags +faststart -an \
+              output/promo-status-1080x1920.mp4
+          fi
+
+      - name: 5. Upload Full HD MP4 Artifact
+        id: upload_mp4
+        uses: actions/upload-artifact@v4
+        with:
+          name: promo-status-1080x1920-mp4
+          path: output/promo-status-1080x1920.mp4
+          retention-days: 30
+
+      - name: 6. Write Download Link to Job Summary
+        run: |
+          {
+            echo "## Promo Video Ready (Full HD 1080x1920 with Audio)"
+            echo "- **Download Link:** [Download MP4 Artifact](${{ steps.upload_mp4.outputs.artifact-url }})"
+          } >> "$GITHUB_STEP_SUMMARY"
