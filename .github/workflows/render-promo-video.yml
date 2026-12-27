@@ -14,7 +14,7 @@ on:
         required: true
         default: 'promo.html'
       audio_file:
-        description: 'Path to voiceover audio in repo (e.g. voiceover.wav)'
+        description: 'Path to voiceover audio in repo (e.g. voiceover.wav; leave blank for silent)'
         required: false
         default: 'voiceover.wav'
       duration_seconds:
@@ -96,6 +96,7 @@ jobs:
           await page.goto(url, { waitUntil: 'networkidle' });
           await page.evaluate(() => document.fonts.ready);
 
+          // Scale 360x640 mobile layout by 3x to fill exact 1080x1920 Full HD crisply
           await page.evaluate(() => {
             const cleanBtn = document.getElementById('cleanBtn');
             if (cleanBtn) cleanBtn.click();
@@ -104,9 +105,30 @@ jobs:
 
             const style = document.createElement('style');
             style.textContent = `
-              body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
-              .app-wrapper { padding: 0 !important; width: 1080px !important; height: 1920px !important; }
-              .stage { width: 1080px !important; height: 1920px !important; max-width: none !important; border-radius: 0 !important; }
+              html, body {
+                width: 1080px !important;
+                height: 1920px !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                overflow: hidden !important;
+                display: block !important;
+              }
+              .app-wrapper {
+                width: 360px !important;
+                height: 640px !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                display: block !important;
+                transform: scale(3) !important;
+                transform-origin: top left !important;
+              }
+              .stage {
+                width: 360px !important;
+                height: 640px !important;
+                max-width: none !important;
+                border-radius: 0 !important;
+                box-shadow: none !important;
+              }
               .controls-bar, .hint-text, .exit-clean-btn { display: none !important; }
             `;
             document.head.appendChild(style);
@@ -118,7 +140,7 @@ jobs:
 
           const trimStartSec = ((Date.now() - recordStart) / 1000).toFixed(3);
           fs.writeFileSync('trim_start.txt', trimStartSec);
-          await page.waitForTimeout(Math.round((durationSec + 0.4) * 1000));
+          await page.waitForTimeout(Math.round((durationSec + 0.5) * 1000));
 
           const videoPath = await page.video().path();
           await context.close();
@@ -134,15 +156,15 @@ jobs:
           mkdir -p output
 
           if [ "$HAS_AUDIO" = "true" ]; then
-            ffmpeg -y -ss "$TRIM_START" -i "$RAW_VIDEO" -i "$AUDIO_FILE" -t "$TARGET_DURATION" \
+            ffmpeg -y -i "$RAW_VIDEO" -i "$AUDIO_FILE" -t "$TARGET_DURATION" \
               -map 0:v:0 -map 1:a:0 \
-              -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#040b18,fps=${FPS}" \
+              -vf "trim=start=${TRIM_START},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#040b18,fps=${FPS}" \
               -c:v libx264 -profile:v high -level 4.1 -pix_fmt yuv420p -crf 18 -preset slow \
               -c:a aac -b:a 192k -ar 44100 -ac 2 -shortest -movflags +faststart \
               output/promo-status-1080x1920.mp4
           else
-            ffmpeg -y -ss "$TRIM_START" -i "$RAW_VIDEO" -t "$TARGET_DURATION" \
-              -vf "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#040b18,fps=${FPS}" \
+            ffmpeg -y -i "$RAW_VIDEO" -t "$TARGET_DURATION" \
+              -vf "trim=start=${TRIM_START},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#040b18,fps=${FPS}" \
               -c:v libx264 -profile:v high -level 4.1 -pix_fmt yuv420p -crf 18 -preset slow \
               -movflags +faststart -an \
               output/promo-status-1080x1920.mp4
